@@ -1,11 +1,16 @@
 {
-"auth_alerted": false,
-"initialized": true,
+"groups": {
+"602962540": {
 "seen": [
 "LQu5b7d2ZFHW8Lx4x/qt/g",
 "mpu1W7SJfhni+hjDvTHuNg",
 "p+o1S+SSIfuG0wnrD113gA",
 "XAFbd9kpdKaiRVEWSxl3Wg",
 "QocyzpSv9Sbuu9DfudFx4w"
-]
+],
+"initialized": true,
+"auth_alerted": false
+},
+"895633119": {}
+}
 }
