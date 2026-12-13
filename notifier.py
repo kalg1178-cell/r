@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Roblox group sales -> Discord notifier.
+
+Runs on a schedule (GitHub Actions). Each run fetches the group's latest
+sales, posts any new ones to a Discord webhook, and saves what it has seen
+in state.json so nothing is sent twice.
+
+Env vars (set as GitHub repository secrets):
+  ROBLOX_COOKIE    .ROBLOSECURITY of a bot/alt account that can view group sales
+  GROUP_ID         numeric Roblox group id
+  DISCORD_WEBHOOK  Discord webhook URL
+"""
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+STATE_FILE = "state.json"
+MAX_PAGES = 3          # up to 300 sales per run
+KEEP_SEEN = 1000       # how many sale ids to remember
+EMBED_COLOR = 0xFF8FC7
+
+COOKIE = os.environ.get("ROBLOX_COOKIE", "").strip()
+if COOKIE.startswith(".ROBLOSECURITY="):
+    COOKIE = COOKIE[len(".ROBLOSECURITY="):]
+GROUP_ID = os.environ.get("GROUP_ID", "").strip()
+WEBHOOK = os.environ.get("DISCORD_WEBHOOK", "").strip()
+
+
+def http(url, method="GET", body=None, headers=None):
+    h = {"User-Agent": "group-sales-notifier/1.0", "Accept": "application/json"}
+    if headers:
+        h.update(headers)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        h["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=h, method=method)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        raw = r.read()
+        return json.loads(raw) if raw else None
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=0)
+
+
+def sale_key(s):
+    return str(s.get("idHash") or s.get("id"))
+
+
+def fetch_sales(seen):
+    sales, cursor = [], ""
+    for _ in range(MAX_PAGES):
+        url = (f"https://economy.roblox.com/v2/groups/{GROUP_ID}/transactions"
+               f"?transactionType=Sale&limit=100&sortOrder=Desc")
+        if cursor:
+            url += "&cursor=" + urllib.parse.quote(cursor)
+        res = http(url, headers={"Cookie": f".ROBLOSECURITY={COOKIE}"}) or {}
+        page = res.get("data") or []
+        sales.extend(page)
+        cursor = res.get("nextPageCursor")
+        # stop once this page reaches sales we already know
+        if not cursor or any(sale_key(s) in seen for s in page):
+            break
+    return sales
+
+
+def thumbnails(sales):
+    """Return {(type, id): imageUrl} for the items in these sales."""
+    out = {}
+    groups = {"Asset": set(), "Bundle": set()}
+    for s in sales:
+        d = s.get("details") or {}
+        t = d.get("type") if d.get("type") in groups else "Asset"
+        if d.get("id"):
+            groups[t].add(str(d["id"]))
+    endpoints = {
+        "Asset": "https://thumbnails.roblox.com/v1/assets?assetIds={}&size=150x150&format=Png",
+        "Bundle": "https://thumbnails.roblox.com/v1/bundles/thumbnails?bundleIds={}&size=150x150&format=Png",
+    }
+    for t, ids in groups.items():
+        ids = list(ids)
+        for i in range(0, len(ids), 50):
+            try:
+                res = http(endpoints[t].format(",".join(ids[i:i + 50]))) or {}
+                for item in res.get("data") or []:
+                    if item.get("imageUrl"):
+                        out[(t, str(item.get("targetId")))] = item["imageUrl"]
+            except Exception as e:  # thumbnails are optional
+                print(f"thumbnail fetch failed: {e}")
+    return out
+
+
+def build_embed(s, thumbs):
+    d = s.get("details") or {}
+    agent = s.get("agent") or {}
+    cur = s.get("currency") or {}
+    t = d.get("type") if d.get("type") in ("Asset", "Bundle") else "Asset"
+    item_id = str(d.get("id") or "")
+    name = d.get("name") or "Unknown item"
+    link = (f"https://www.roblox.com/bundles/{item_id}" if t == "Bundle"
+            else f"https://www.roblox.com/catalog/{item_id}") if item_id else None
+    buyer = agent.get("name") or "Unknown"
+    buyer_val = (f"[{buyer}](https://www.roblox.com/users/{agent['id']}/profile)"
+                 if agent.get("id") else buyer)
+    embed = {
+        "title": f"💸 {name}",
+        "color": EMBED_COLOR,
+        "fields": [
+            {"name": "Buyer", "value": buyer_val, "inline": True},
+            {"name": "Earned", "value": f"R$ {cur.get('amount', '?')}", "inline": True},
+        ],
+        "footer": {"text": "Pending" if s.get("isPending") else "Sale"},
+    }
+    if link:
+        embed["url"] = link
+    if s.get("created"):
+        embed["timestamp"] = s["created"]
+    img = thumbs.get((t, item_id))
+    if img:
+        embed["thumbnail"] = {"url": img}
+    return embed
+
+
+def post_discord(payload):
+    for attempt in range(5):
+        try:
+            http(WEBHOOK, method="POST", body=payload)
+            return
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                try:
+                    wait = float(json.loads(e.read()).get("retry_after", 2))
+                except Exception:
+                    wait = 2
+                time.sleep(wait + 0.5)
+                continue
+            raise
+    raise RuntimeError("Discord kept rate-limiting")
+
+
+def main():
+    missing = [n for n, v in (("ROBLOX_COOKIE", COOKIE), ("GROUP_ID", GROUP_ID),
+                              ("DISCORD_WEBHOOK", WEBHOOK)) if not v]
+    if missing:
+        sys.exit(f"Missing secrets: {', '.join(missing)}")
+
+    state = load_state()
+    seen_list = state.get("seen", [])
+    seen = set(seen_list)
+
+    try:
+        sales = fetch_sales(seen)
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            # cookie expired or no permission: tell Discord once, not every run
+            if not state.get("auth_alerted"):
+                post_discord({"content": "⚠️ Sales bot can't read group sales "
+                              f"(HTTP {e.code}). The Roblox cookie probably expired "
+                              "or the account lost its permission. Update the "
+                              "ROBLOX_COOKIE secret on GitHub."})
+                state["auth_alerted"] = True
+                save_state(state)
+            sys.exit(f"Roblox auth error {e.code}")
+        raise
+
+    state["auth_alerted"] = False
+
+    if not state.get("initialized"):
+        # first run: remember existing sales without spamming them
+        state["initialized"] = True
+        state["seen"] = [sale_key(s) for s in sales][:KEEP_SEEN]
+        save_state(state)
+        post_discord({"content": f"✅ Sales bot connected to group {GROUP_ID}. "
+                      "New sales will show up here."})
+        print(f"Initialized with {len(sales)} existing sales")
+        return
+
+    new = [s for s in sales if sale_key(s) not in seen]
+    # dedupe within this batch too (the API can repeat/reorder items)
+    uniq, keys = [], set()
+    for s in new:
+        k = sale_key(s)
+        if k not in keys:
+            keys.add(k)
+            uniq.append(s)
+    uniq.sort(key=lambda s: s.get("created") or "")  # oldest first
+
+    if uniq:
+        thumbs = thumbnails(uniq)
+        embeds = [build_embed(s, thumbs) for s in uniq]
+        for i in range(0, len(embeds), 10):  # Discord max 10 embeds/message
+            post_discord({"embeds": embeds[i:i + 10]})
+            time.sleep(1)
+
+    state["seen"] = ([sale_key(s) for s in uniq][::-1] + seen_list)[:KEEP_SEEN]
+    save_state(state)
+    print(f"Posted {len(uniq)} new sale(s)")
+
+
+if __name__ == "__main__":
+    main()
