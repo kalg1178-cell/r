@@ -8,9 +8,15 @@ what it has seen in state.json so nothing is sent twice.
 Env vars (set as GitHub repository secrets):
   ROBLOX_COOKIE    .ROBLOSECURITY of a bot/alt account that can view sales
                    in every group listed
-  GROUP_ID         one or more numeric group ids, comma separated
-                   (e.g. "602962540, 12345678")
-  DISCORD_WEBHOOK  Discord webhook URL
+  GROUPS           one line per group: <group id> <webhook url> [ping]
+                   e.g.
+                     602962540 https://discord.com/api/webhooks/aaa ping
+                     12345678  https://discord.com/api/webhooks/bbb
+                   "ping" = tag DISCORD_USER_ID on that group's sales.
+                   A line without a webhook uses DISCORD_WEBHOOK.
+  GROUP_ID         (old way, used only when GROUPS is empty) comma separated
+                   ids that all post to DISCORD_WEBHOOK and all ping
+  DISCORD_WEBHOOK  default Discord webhook URL
   DISCORD_USER_ID  (optional) your Discord user id, to be pinged on sales
   BACKFILL         (optional) resend the last N sales of each group (max 1000)
 """
@@ -31,9 +37,30 @@ EMBED_COLOR = 0xFF8FC7
 COOKIE = os.environ.get("ROBLOX_COOKIE", "").strip()
 if COOKIE.startswith(".ROBLOSECURITY="):
     COOKIE = COOKIE[len(".ROBLOSECURITY="):]
-GROUP_IDS = list(dict.fromkeys(re.findall(r"\d+", os.environ.get("GROUP_ID", ""))))
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK", "").strip()
 USER_ID = "".join(ch for ch in os.environ.get("DISCORD_USER_ID", "") if ch.isdigit())
+
+
+def parse_groups():
+    """[{id, webhook, ping}] from GROUPS, falling back to GROUP_ID."""
+    groups, ids = [], set()
+    for line in os.environ.get("GROUPS", "").splitlines():
+        tokens = re.split(r"[\s,]+", line.strip())
+        gid = next((t for t in tokens if t.isdigit()), None)
+        if not gid or gid in ids:
+            continue
+        hook = next((t for t in tokens if t.startswith("http")), WEBHOOK)
+        ping = any(t.lower() == "ping" for t in tokens)
+        ids.add(gid)
+        groups.append({"id": gid, "webhook": hook, "ping": ping})
+    if not groups:
+        for gid in dict.fromkeys(re.findall(r"\d+", os.environ.get("GROUP_ID", ""))):
+            groups.append({"id": gid, "webhook": WEBHOOK, "ping": True})
+    return groups
+
+
+GROUPS = parse_groups()
+GROUP_IDS = [g["id"] for g in GROUPS]
 try:
     BACKFILL = max(0, min(1000, int(os.environ.get("BACKFILL") or 0)))
 except ValueError:
@@ -168,11 +195,11 @@ def build_embed(s, thumbs, gname=None, gid=None):
     return embed
 
 
-def post_discord(payload):
+def post_discord(webhook, payload):
     payload.setdefault("allowed_mentions", {"parse": []})
     for attempt in range(5):
         try:
-            http(WEBHOOK, method="POST", body=payload)
+            http(webhook, method="POST", body=payload)
             return
         except urllib.error.HTTPError as e:
             if e.code == 429:
@@ -186,22 +213,25 @@ def post_discord(payload):
     raise RuntimeError("Discord kept rate-limiting")
 
 
-def post_sales(sales, gname, gid, header=None):
+def post_sales(g, sales, gname, header=None):
+    gid = g["id"]
+    ping = USER_ID if g["ping"] else ""
     thumbs = thumbnails(sales)
     embeds = [build_embed(s, thumbs, gname, gid) for s in sales]
     for i in range(0, len(embeds), 10):  # Discord max 10 embeds/message
         payload = {"embeds": embeds[i:i + 10]}
         if i == 0:  # one ping per group per run, not per message
-            text = " ".join(x for x in (f"<@{USER_ID}>" if USER_ID else "", header or "") if x)
+            text = " ".join(x for x in (f"<@{ping}>" if ping else "", header or "") if x)
             if text:
                 payload["content"] = text
-            payload["allowed_mentions"] = {"users": [USER_ID] if USER_ID else []}
-        post_discord(payload)
+            payload["allowed_mentions"] = {"users": [ping] if ping else []}
+        post_discord(g["webhook"], payload)
         time.sleep(1)
 
 
-def process_group(gid, gstate):
+def process_group(g, gstate):
     """Returns True if the group was read successfully."""
+    gid = g["id"]
     gname = group_name(gid)
     seen_list = gstate.get("seen", [])
     seen = set(seen_list)
@@ -215,7 +245,7 @@ def process_group(gid, gstate):
         if e.code in (401, 403):
             # cookie expired or no permission: tell Discord once, not every run
             if not gstate.get("auth_alerted"):
-                post_discord({"content": f"⚠️ Sales bot can't read sales of **{gname}** "
+                post_discord(g["webhook"], {"content": f"⚠️ Sales bot can't read sales of **{gname}** "
                               f"(HTTP {e.code}). The Roblox cookie probably expired, or "
                               "the bot account doesn't have permission to view this "
                               "group's sales. Fix it and update the ROBLOX_COOKIE "
@@ -242,7 +272,7 @@ def process_group(gid, gstate):
     elif not gstate.get("initialized"):
         # first run for this group: remember existing sales without spamming
         to_post = []
-        post_discord({"content": f"✅ Sales bot connected to **{gname}** ({gid}). "
+        post_discord(g["webhook"], {"content": f"✅ Sales bot connected to **{gname}** ({gid}). "
                       "New sales will show up here."})
         print(f"[{gid}] Initialized with {len(uniq)} existing sales")
     else:
@@ -250,7 +280,7 @@ def process_group(gid, gstate):
 
     to_post.sort(key=lambda s: s.get("created") or "")  # oldest first
     if to_post:
-        post_sales(to_post, gname, gid, header)
+        post_sales(g, to_post, gname, header)
 
     gstate["initialized"] = True
     merged, mkeys = [], set()
@@ -264,17 +294,18 @@ def process_group(gid, gstate):
 
 
 def main():
-    missing = [n for n, v in (("ROBLOX_COOKIE", COOKIE), ("GROUP_ID", GROUP_IDS),
-                              ("DISCORD_WEBHOOK", WEBHOOK)) if not v]
+    missing = [n for n, v in (("ROBLOX_COOKIE", COOKIE), ("GROUPS or GROUP_ID", GROUPS)) if not v]
+    missing += [f"webhook for group {g['id']}" for g in GROUPS if not g["webhook"]]
     if missing:
         sys.exit(f"Missing secrets: {', '.join(missing)}")
 
     state = load_state()
     failed = []
-    for gid in GROUP_IDS:
+    for g in GROUPS:
+        gid = g["id"]
         gstate = state["groups"].setdefault(gid, {})
         try:
-            if not process_group(gid, gstate):
+            if not process_group(g, gstate):
                 failed.append(gid)
         except Exception as e:  # one broken group shouldn't stop the others
             print(f"[{gid}] error: {e}")
