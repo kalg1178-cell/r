@@ -9,6 +9,8 @@ Env vars (set as GitHub repository secrets):
   ROBLOX_COOKIE    .ROBLOSECURITY of a bot/alt account that can view group sales
   GROUP_ID         numeric Roblox group id
   DISCORD_WEBHOOK  Discord webhook URL
+  DISCORD_USER_ID  (optional) your Discord user id, to be pinged on sales
+  BACKFILL         (optional) resend the last N sales on this run (max 1000)
 """
 import json
 import os
@@ -28,6 +30,11 @@ if COOKIE.startswith(".ROBLOSECURITY="):
     COOKIE = COOKIE[len(".ROBLOSECURITY="):]
 GROUP_ID = os.environ.get("GROUP_ID", "").strip()
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK", "").strip()
+USER_ID = "".join(ch for ch in os.environ.get("DISCORD_USER_ID", "") if ch.isdigit())
+try:
+    BACKFILL = max(0, min(1000, int(os.environ.get("BACKFILL") or 0)))
+except ValueError:
+    BACKFILL = 0
 
 
 def http(url, method="GET", body=None, headers=None):
@@ -61,9 +68,9 @@ def sale_key(s):
     return str(s.get("idHash") or s.get("id"))
 
 
-def fetch_sales(seen):
+def fetch_sales(seen, max_pages=MAX_PAGES):
     sales, cursor = [], ""
-    for _ in range(MAX_PAGES):
+    for _ in range(max_pages):
         url = (f"https://economy.roblox.com/v2/groups/{GROUP_ID}/transactions"
                f"?transactionType=Sale&limit=100&sortOrder=Desc")
         if cursor:
@@ -163,7 +170,10 @@ def main():
     seen = set(seen_list)
 
     try:
-        sales = fetch_sales(seen)
+        if BACKFILL:
+            sales = fetch_sales(set(), max_pages=(BACKFILL + 99) // 100)
+        else:
+            sales = fetch_sales(seen)
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             # cookie expired or no permission: tell Discord once, not every run
@@ -179,36 +189,52 @@ def main():
 
     state["auth_alerted"] = False
 
-    if not state.get("initialized"):
-        # first run: remember existing sales without spamming them
-        state["initialized"] = True
-        state["seen"] = [sale_key(s) for s in sales][:KEEP_SEEN]
-        save_state(state)
-        post_discord({"content": f"✅ Sales bot connected to group {GROUP_ID}. "
-                      "New sales will show up here."})
-        print(f"Initialized with {len(sales)} existing sales")
-        return
-
-    new = [s for s in sales if sale_key(s) not in seen]
-    # dedupe within this batch too (the API can repeat/reorder items)
+    # dedupe (the API can repeat/reorder items); list stays newest first
     uniq, keys = [], set()
-    for s in new:
+    for s in sales:
         k = sale_key(s)
         if k not in keys:
             keys.add(k)
             uniq.append(s)
-    uniq.sort(key=lambda s: s.get("created") or "")  # oldest first
 
-    if uniq:
-        thumbs = thumbnails(uniq)
-        embeds = [build_embed(s, thumbs) for s in uniq]
+    header = None
+    if BACKFILL:
+        to_post = uniq[:BACKFILL]
+        header = f"📜 Last {len(to_post)} sale(s):"
+    elif not state.get("initialized"):
+        # first run: remember existing sales without spamming them
+        to_post = []
+        post_discord({"content": f"✅ Sales bot connected to group {GROUP_ID}. "
+                      "New sales will show up here."})
+        print(f"Initialized with {len(uniq)} existing sales")
+    else:
+        to_post = [s for s in uniq if sale_key(s) not in seen]
+
+    to_post.sort(key=lambda s: s.get("created") or "")  # oldest first
+    if to_post:
+        thumbs = thumbnails(to_post)
+        embeds = [build_embed(s, thumbs) for s in to_post]
         for i in range(0, len(embeds), 10):  # Discord max 10 embeds/message
-            post_discord({"embeds": embeds[i:i + 10]})
+            payload = {"embeds": embeds[i:i + 10]}
+            if i == 0:  # one ping per run, not per message
+                text = " ".join(x for x in (f"<@{USER_ID}>" if USER_ID else "", header or "") if x)
+                if text:
+                    payload["content"] = text
+                payload["allowed_mentions"] = {"users": [USER_ID] if USER_ID else []}
+            else:
+                payload["allowed_mentions"] = {"parse": []}
+            post_discord(payload)
             time.sleep(1)
 
-    state["seen"] = ([sale_key(s) for s in uniq][::-1] + seen_list)[:KEEP_SEEN]
+    state["initialized"] = True
+    merged, mkeys = [], set()
+    for k in [sale_key(s) for s in uniq] + seen_list:
+        if k not in mkeys:
+            mkeys.add(k)
+            merged.append(k)
+    state["seen"] = merged[:KEEP_SEEN]
     save_state(state)
-    print(f"Posted {len(uniq)} new sale(s)")
+    print(f"Posted {len(to_post)} sale(s)")
 
 
 if __name__ == "__main__":
