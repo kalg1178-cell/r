@@ -26,6 +26,7 @@ jobs:
         run: python3 notifier.py
         env:
           ROBLOX_COOKIE: ${{ secrets.ROBLOX_COOKIE }}
+          GROUPS: ${{ secrets.GROUPS }}
           GROUP_ID: ${{ secrets.GROUP_ID }}
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           DISCORD_USER_ID: ${{ secrets.DISCORD_USER_ID }}
