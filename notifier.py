@@ -19,6 +19,7 @@ Env vars (set as GitHub repository secrets):
   DISCORD_WEBHOOK  default Discord webhook URL
   DISCORD_USER_ID  (optional) your Discord user id, to be pinged on sales
   BACKFILL         (optional) resend the last N sales of each group (max 1000)
+  BACKFILL_GROUP   (optional) only backfill this group id (empty = all groups)
 """
 import json
 import os
@@ -65,6 +66,7 @@ try:
     BACKFILL = max(0, min(1000, int(os.environ.get("BACKFILL") or 0)))
 except ValueError:
     BACKFILL = 0
+BACKFILL_GROUP = "".join(ch for ch in os.environ.get("BACKFILL_GROUP", "") if ch.isdigit())
 
 
 def http(url, method="GET", body=None, headers=None):
@@ -232,13 +234,14 @@ def post_sales(g, sales, gname, header=None):
 def process_group(g, gstate):
     """Returns True if the group was read successfully."""
     gid = g["id"]
+    backfill = BACKFILL if (not BACKFILL_GROUP or BACKFILL_GROUP == gid) else 0
     gname = group_name(gid)
     seen_list = gstate.get("seen", [])
     seen = set(seen_list)
 
     try:
-        if BACKFILL:
-            sales = fetch_sales(gid, set(), max_pages=(BACKFILL + 99) // 100)
+        if backfill:
+            sales = fetch_sales(gid, set(), max_pages=(backfill + 99) // 100)
         else:
             sales = fetch_sales(gid, seen)
     except urllib.error.HTTPError as e:
@@ -266,8 +269,8 @@ def process_group(g, gstate):
             uniq.append(s)
 
     header = None
-    if BACKFILL:
-        to_post = uniq[:BACKFILL]
+    if backfill:
+        to_post = uniq[:backfill]
         header = f"📜 Last {len(to_post)} sale(s) of **{gname}**:"
     elif not gstate.get("initialized"):
         # first run for this group: remember existing sales without spamming
