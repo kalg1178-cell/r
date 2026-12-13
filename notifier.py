@@ -133,7 +133,9 @@ def build_embed(s, thumbs):
         "footer": {"text": "Pending" if s.get("isPending") else "Sale"},
     }
     if link:
-        embed["url"] = link
+        # Discord merges embeds that share a URL into one, so two sales of the
+        # same item would show as a single card. A per-sale query keeps them apart.
+        embed["url"] = f"{link}?sale={urllib.parse.quote(sale_key(s), safe='')}"
     if s.get("created"):
         embed["timestamp"] = s["created"]
     img = thumbs.get((t, item_id))
