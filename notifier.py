@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Roblox group sales -> Discord notifier.
 
-Runs on a schedule (GitHub Actions). Each run fetches the group's latest
-sales, posts any new ones to a Discord webhook, and saves what it has seen
-in state.json so nothing is sent twice.
+Runs on a schedule (GitHub Actions). Each run fetches the latest sales of
+every configured group, posts any new ones to a Discord webhook, and saves
+what it has seen in state.json so nothing is sent twice.
 
 Env vars (set as GitHub repository secrets):
-  ROBLOX_COOKIE    .ROBLOSECURITY of a bot/alt account that can view group sales
-  GROUP_ID         numeric Roblox group id
+  ROBLOX_COOKIE    .ROBLOSECURITY of a bot/alt account that can view sales
+                   in every group listed
+  GROUP_ID         one or more numeric group ids, comma separated
+                   (e.g. "602962540, 12345678")
   DISCORD_WEBHOOK  Discord webhook URL
   DISCORD_USER_ID  (optional) your Discord user id, to be pinged on sales
-  BACKFILL         (optional) resend the last N sales on this run (max 1000)
+  BACKFILL         (optional) resend the last N sales of each group (max 1000)
 """
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -21,14 +24,14 @@ import urllib.parse
 import urllib.request
 
 STATE_FILE = "state.json"
-MAX_PAGES = 3          # up to 300 sales per run
-KEEP_SEEN = 1000       # how many sale ids to remember
+MAX_PAGES = 3          # up to 300 sales per group per run
+KEEP_SEEN = 1000       # how many sale ids to remember per group
 EMBED_COLOR = 0xFF8FC7
 
 COOKIE = os.environ.get("ROBLOX_COOKIE", "").strip()
 if COOKIE.startswith(".ROBLOSECURITY="):
     COOKIE = COOKIE[len(".ROBLOSECURITY="):]
-GROUP_ID = os.environ.get("GROUP_ID", "").strip()
+GROUP_IDS = list(dict.fromkeys(re.findall(r"\d+", os.environ.get("GROUP_ID", ""))))
 WEBHOOK = os.environ.get("DISCORD_WEBHOOK", "").strip()
 USER_ID = "".join(ch for ch in os.environ.get("DISCORD_USER_ID", "") if ch.isdigit())
 try:
@@ -54,9 +57,19 @@ def http(url, method="GET", body=None, headers=None):
 def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
-            return json.load(f)
+            state = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+        state = {}
+    state.setdefault("groups", {})
+    # migrate the old single-group format into the first group
+    if "seen" in state or "initialized" in state:
+        if GROUP_IDS:
+            g = state["groups"].setdefault(GROUP_IDS[0], {})
+            g.setdefault("seen", state.get("seen", []))
+            g.setdefault("initialized", state.get("initialized", False))
+        for k in ("seen", "initialized", "auth_alerted"):
+            state.pop(k, None)
+    return state
 
 
 def save_state(state):
@@ -68,10 +81,17 @@ def sale_key(s):
     return str(s.get("idHash") or s.get("id"))
 
 
-def fetch_sales(seen, max_pages=MAX_PAGES):
+def group_name(gid):
+    try:
+        return (http(f"https://groups.roblox.com/v1/groups/{gid}") or {}).get("name") or f"Group {gid}"
+    except Exception:
+        return f"Group {gid}"
+
+
+def fetch_sales(gid, seen, max_pages=MAX_PAGES):
     sales, cursor = [], ""
     for _ in range(max_pages):
-        url = (f"https://economy.roblox.com/v2/groups/{GROUP_ID}/transactions"
+        url = (f"https://economy.roblox.com/v2/groups/{gid}/transactions"
                f"?transactionType=Sale&limit=100&sortOrder=Desc")
         if cursor:
             url += "&cursor=" + urllib.parse.quote(cursor)
@@ -111,7 +131,7 @@ def thumbnails(sales):
     return out
 
 
-def build_embed(s, thumbs):
+def build_embed(s, thumbs, gname=None, gid=None):
     d = s.get("details") or {}
     agent = s.get("agent") or {}
     cur = s.get("currency") or {}
@@ -132,6 +152,10 @@ def build_embed(s, thumbs):
         ],
         "footer": {"text": "Pending" if s.get("isPending") else "Sale"},
     }
+    if gname:
+        embed["author"] = {"name": gname}
+        if gid:
+            embed["author"]["url"] = f"https://www.roblox.com/communities/{gid}"
     if link:
         # Discord merges embeds that share a URL into one, so two sales of the
         # same item would show as a single card. A per-sale query keeps them apart.
@@ -145,6 +169,7 @@ def build_embed(s, thumbs):
 
 
 def post_discord(payload):
+    payload.setdefault("allowed_mentions", {"parse": []})
     for attempt in range(5):
         try:
             http(WEBHOOK, method="POST", body=payload)
@@ -161,35 +186,46 @@ def post_discord(payload):
     raise RuntimeError("Discord kept rate-limiting")
 
 
-def main():
-    missing = [n for n, v in (("ROBLOX_COOKIE", COOKIE), ("GROUP_ID", GROUP_ID),
-                              ("DISCORD_WEBHOOK", WEBHOOK)) if not v]
-    if missing:
-        sys.exit(f"Missing secrets: {', '.join(missing)}")
+def post_sales(sales, gname, gid, header=None):
+    thumbs = thumbnails(sales)
+    embeds = [build_embed(s, thumbs, gname, gid) for s in sales]
+    for i in range(0, len(embeds), 10):  # Discord max 10 embeds/message
+        payload = {"embeds": embeds[i:i + 10]}
+        if i == 0:  # one ping per group per run, not per message
+            text = " ".join(x for x in (f"<@{USER_ID}>" if USER_ID else "", header or "") if x)
+            if text:
+                payload["content"] = text
+            payload["allowed_mentions"] = {"users": [USER_ID] if USER_ID else []}
+        post_discord(payload)
+        time.sleep(1)
 
-    state = load_state()
-    seen_list = state.get("seen", [])
+
+def process_group(gid, gstate):
+    """Returns True if the group was read successfully."""
+    gname = group_name(gid)
+    seen_list = gstate.get("seen", [])
     seen = set(seen_list)
 
     try:
         if BACKFILL:
-            sales = fetch_sales(set(), max_pages=(BACKFILL + 99) // 100)
+            sales = fetch_sales(gid, set(), max_pages=(BACKFILL + 99) // 100)
         else:
-            sales = fetch_sales(seen)
+            sales = fetch_sales(gid, seen)
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             # cookie expired or no permission: tell Discord once, not every run
-            if not state.get("auth_alerted"):
-                post_discord({"content": "⚠️ Sales bot can't read group sales "
-                              f"(HTTP {e.code}). The Roblox cookie probably expired "
-                              "or the account lost its permission. Update the "
-                              "ROBLOX_COOKIE secret on GitHub."})
-                state["auth_alerted"] = True
-                save_state(state)
-            sys.exit(f"Roblox auth error {e.code}")
+            if not gstate.get("auth_alerted"):
+                post_discord({"content": f"⚠️ Sales bot can't read sales of **{gname}** "
+                              f"(HTTP {e.code}). The Roblox cookie probably expired, or "
+                              "the bot account doesn't have permission to view this "
+                              "group's sales. Fix it and update the ROBLOX_COOKIE "
+                              "secret on GitHub if needed."})
+                gstate["auth_alerted"] = True
+            print(f"[{gid}] Roblox auth error {e.code}")
+            return False
         raise
 
-    state["auth_alerted"] = False
+    gstate["auth_alerted"] = False
 
     # dedupe (the API can repeat/reorder items); list stays newest first
     uniq, keys = [], set()
@@ -202,41 +238,51 @@ def main():
     header = None
     if BACKFILL:
         to_post = uniq[:BACKFILL]
-        header = f"📜 Last {len(to_post)} sale(s):"
-    elif not state.get("initialized"):
-        # first run: remember existing sales without spamming them
+        header = f"📜 Last {len(to_post)} sale(s) of **{gname}**:"
+    elif not gstate.get("initialized"):
+        # first run for this group: remember existing sales without spamming
         to_post = []
-        post_discord({"content": f"✅ Sales bot connected to group {GROUP_ID}. "
+        post_discord({"content": f"✅ Sales bot connected to **{gname}** ({gid}). "
                       "New sales will show up here."})
-        print(f"Initialized with {len(uniq)} existing sales")
+        print(f"[{gid}] Initialized with {len(uniq)} existing sales")
     else:
         to_post = [s for s in uniq if sale_key(s) not in seen]
 
     to_post.sort(key=lambda s: s.get("created") or "")  # oldest first
     if to_post:
-        thumbs = thumbnails(to_post)
-        embeds = [build_embed(s, thumbs) for s in to_post]
-        for i in range(0, len(embeds), 10):  # Discord max 10 embeds/message
-            payload = {"embeds": embeds[i:i + 10]}
-            if i == 0:  # one ping per run, not per message
-                text = " ".join(x for x in (f"<@{USER_ID}>" if USER_ID else "", header or "") if x)
-                if text:
-                    payload["content"] = text
-                payload["allowed_mentions"] = {"users": [USER_ID] if USER_ID else []}
-            else:
-                payload["allowed_mentions"] = {"parse": []}
-            post_discord(payload)
-            time.sleep(1)
+        post_sales(to_post, gname, gid, header)
 
-    state["initialized"] = True
+    gstate["initialized"] = True
     merged, mkeys = [], set()
     for k in [sale_key(s) for s in uniq] + seen_list:
         if k not in mkeys:
             mkeys.add(k)
             merged.append(k)
-    state["seen"] = merged[:KEEP_SEEN]
-    save_state(state)
-    print(f"Posted {len(to_post)} sale(s)")
+    gstate["seen"] = merged[:KEEP_SEEN]
+    print(f"[{gid}] Posted {len(to_post)} sale(s)")
+    return True
+
+
+def main():
+    missing = [n for n, v in (("ROBLOX_COOKIE", COOKIE), ("GROUP_ID", GROUP_IDS),
+                              ("DISCORD_WEBHOOK", WEBHOOK)) if not v]
+    if missing:
+        sys.exit(f"Missing secrets: {', '.join(missing)}")
+
+    state = load_state()
+    failed = []
+    for gid in GROUP_IDS:
+        gstate = state["groups"].setdefault(gid, {})
+        try:
+            if not process_group(gid, gstate):
+                failed.append(gid)
+        except Exception as e:  # one broken group shouldn't stop the others
+            print(f"[{gid}] error: {e}")
+            failed.append(gid)
+        save_state(state)
+
+    if failed:
+        sys.exit(f"Failed groups: {', '.join(failed)}")
 
 
 if __name__ == "__main__":
