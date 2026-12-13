@@ -77,10 +77,25 @@ def http(url, method="GET", body=None, headers=None):
     if body is not None:
         data = json.dumps(body).encode()
         h["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=h, method=method)
-    with urllib.request.urlopen(req, timeout=30) as r:
-        raw = r.read()
-        return json.loads(raw) if raw else None
+    attempts = 5 if method == "GET" else 1
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, data=data, headers=h, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read()
+                return json.loads(raw) if raw else None
+        except urllib.error.HTTPError as e:
+            # Roblox rate limit: wait and retry instead of failing the run
+            if e.code == 429 and attempt < attempts - 1:
+                try:
+                    wait = float(e.headers.get("Retry-After") or 0)
+                except (TypeError, ValueError):
+                    wait = 0
+                wait = min(max(wait, 5 * 2 ** attempt), 60)  # 5, 10, 20, 40s
+                print(f"rate limited by {urllib.parse.urlparse(url).netloc}, waiting {wait:.0f}s")
+                time.sleep(wait)
+                continue
+            raise
 
 
 def load_state():
@@ -119,8 +134,10 @@ def group_name(gid):
 
 def fetch_sales(gid, seen, max_pages=MAX_PAGES):
     sales, cursor = [], ""
-    for _ in range(max_pages):
-        url = (f"https://economy.roblox.com/v2/groups/{gid}/transactions"
+    for page_no in range(max_pages):
+        if page_no:
+            time.sleep(2)  # don't hammer Roblox when paging through many sales
+        url =(f"https://economy.roblox.com/v2/groups/{gid}/transactions"
                f"?transactionType=Sale&limit=100&sortOrder=Desc")
         if cursor:
             url += "&cursor=" + urllib.parse.quote(cursor)
@@ -284,6 +301,8 @@ def process_group(g, gstate):
     to_post.sort(key=lambda s: s.get("created") or "")  # oldest first
     if to_post:
         post_sales(g, to_post, gname, header)
+    elif backfill:
+        post_discord(g["webhook"], {"content": f"📜 No sales found for **{gname}** ({gid})."})
 
     gstate["initialized"] = True
     merged, mkeys = [], set()
@@ -303,8 +322,14 @@ def main():
         sys.exit(f"Missing secrets: {', '.join(missing)}")
 
     state = load_state()
+    print("Groups:", ", ".join(f"{g['id']} (ping={g['ping']}, webhook=...{g['webhook'][-6:]})"
+                               for g in GROUPS))
+    if BACKFILL:
+        print(f"Backfill {BACKFILL} for group: {BACKFILL_GROUP or 'all'}")
     failed = []
-    for g in GROUPS:
+    for n, g in enumerate(GROUPS):
+        if n:
+            time.sleep(3)  # space out requests to Roblox between groups
         gid = g["id"]
         gstate = state["groups"].setdefault(gid, {})
         try:
