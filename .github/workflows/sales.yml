@@ -1,0 +1,61 @@
+name: Roblox sales notifier
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: "Resend the last N sales (0 = only new ones)"
+        required: false
+        default: "0"
+      group:
+        description: "Only this group id (empty = all groups)"
+        required: false
+        default: ""
+      rebuild_stats:
+        description: "Rebuild stats from the full sales history"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sales-notifier
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # take the newest commit when the job STARTS, not when it was queued;
+          # the state itself is read from the branch "state" (see state.sh)
+          ref: ${{ github.ref_name }}
+      - name: Load state
+        id: load
+        run: bash state.sh load
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+      - name: Check sales
+        run: python3 notifier.py
+        env:
+          ROBLOX_COOKIE: ${{ secrets.ROBLOX_COOKIE }}
+          GROUPS: ${{ secrets.GROUPS }}
+          GROUPS_EXTRA: ${{ secrets.GROUPS_EXTRA }}
+          GAMES: "10795218860:808247118"
+          GROUP_ID: ${{ secrets.GROUP_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          DISCORD_USER_ID: ${{ secrets.DISCORD_USER_ID }}
+          BACKFILL: ${{ github.event.inputs.backfill || '0' }}
+          BACKFILL_GROUP: ${{ github.event.inputs.group || '' }}
+          REBUILD_STATS: ${{ github.event.inputs.rebuild_stats || 'false' }}
+      - name: Save state
+        if: always() && steps.load.outcome == 'success'
+        run: bash state.sh save
+        env:
+          STATE_KEY: ${{ secrets.STATE_KEY }}
