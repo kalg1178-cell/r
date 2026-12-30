@@ -1,0 +1,29 @@
+name: Sales report
+
+on:
+  workflow_dispatch:
+    inputs:
+      group:
+        description: "Group name or id"
+        required: true
+        default: "MilkyPack"
+
+concurrency:
+  group: sales-report
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and post the report
+        run: python3 report.py
+        env:
+          ROBLOX_COOKIE: ${{ secrets.ROBLOX_COOKIE }}
+          GROUPS: ${{ secrets.GROUPS }}
+          GROUPS_EXTRA: ${{ secrets.GROUPS_EXTRA }}
+          GROUP_ID: ${{ secrets.GROUP_ID }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          REPORT_GROUP: ${{ github.event.inputs.group }}
